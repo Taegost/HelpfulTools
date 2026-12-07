@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+#
+# claudes — Claude Code launcher with per-machine config.
+#
+# Machine-specific settings AND secrets live in ~/.config/claudes.env
+# (one file per machine, NEVER in git):
+#   CLAUDES_GH_ENABLED     true/false/1/0 — gate the gh-token block (work: false)
+#   GH_HANDLE              default gh account; -cin still overrides to cinandriel
+#   CLAUDES_USE_LITELLM    true/false/1/0 — route Anthropic through LiteLLM
+#   ANTHROPIC_AUTH_TOKEN   LiteLLM key (only needed when CLAUDES_USE_LITELLM=true)
+#   ANTHROPIC_BASE_URL     optional override (default: home LiteLLM host)
+# Override the file location with CLAUDES_ENV_FILE.
+
+ENV_FILE="${CLAUDES_ENV_FILE:-$HOME/.config/claudes.env}"
+# tr -d '\r': a CRLF-saved .env (Windows/WSL editors) would corrupt values
+[[ -f "$ENV_FILE" ]] && source <(tr -d '\r' < "$ENV_FILE")
+
+# --- Defaults (home values) for anything the .env leaves unset ---
+: "${CLAUDES_GH_ENABLED:=true}"
+: "${GH_HANDLE:=Taegost}"
+: "${CLAUDES_USE_LITELLM:=true}"
+
+# Normalize booleans: 1/true/yes/on (any case) -> true, anything else -> false.
+# `if $CLAUDES_USE_LITELLM` executes the string, so a raw "1" would fail as a command
+# and silently take the else branch — normalize first.
+norm_bool() {
+    case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+        1|true|yes|on) echo true ;;
+        *)             echo false ;;
+    esac
+}
+CLAUDES_GH_ENABLED="$(norm_bool "$CLAUDES_GH_ENABLED")"
+CLAUDES_USE_LITELLM="$(norm_bool "$CLAUDES_USE_LITELLM")"
+
+# --- Parse arguments ---
+ARG=""
+SESSION_SUFFIX=""
+
+usage() { echo "Usage: claudes [NUMBER | -c | -cNUMBER] [-cin]" >&2; }
+
+for a in "$@"; do
+    if [[ "$a" == "-cin" ]]; then
+        GH_HANDLE="cinandriel"
+    elif [[ -z "$ARG" ]]; then
+        ARG="$a"
+    else
+        usage
+        exit 1
+    fi
+done
+
+if [[ -z "$ARG" ]]; then
+    : # defaults above are fine
+
+elif [[ "$ARG" =~ ^[0-9]+$ ]]; then
+    SESSION_SUFFIX="$ARG"
+
+elif [[ "$ARG" == "-c" ]]; then
+    CLAUDES_USE_LITELLM=false
+
+elif [[ "$ARG" =~ ^-c([0-9]+)$ ]]; then
+    CLAUDES_USE_LITELLM=false
+    SESSION_SUFFIX="${BASH_REMATCH[1]}"
+
+else
+    usage
+    exit 1
+fi
+
+SESSION="claude${SESSION_SUFFIX}"
+[[ "$GH_HANDLE" == "cinandriel" ]] && SESSION="${SESSION}-cin"
+
+# --- GitHub account (skipped entirely when CLAUDES_GH_ENABLED is off) ---
+if $CLAUDES_GH_ENABLED; then
+    if ! GH_TOKEN="$(gh auth token --user "$GH_HANDLE" 2>/dev/null)"; then
+        echo "No gh token for '$GH_HANDLE' — run: gh auth login --hostname github.com --with-token" >&2
+        exit 1
+    fi
+    export GH_TOKEN
+else
+    unset GH_TOKEN  # drop any stale token inherited from the parent shell
+fi
+
+# --- Environment ---
+export CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=75
+export CLAUDE_CODE_AUTO_COMPACT_WINDOW=256000
+export CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1
+export CLAUDE_CODE_NO_FLICKER=1
+
+if $CLAUDES_USE_LITELLM; then
+    if [[ -z "${ANTHROPIC_AUTH_TOKEN:-}" ]]; then
+        echo "CLAUDES_USE_LITELLM is on but ANTHROPIC_AUTH_TOKEN is unset — add it to $ENV_FILE" >&2
+        exit 1
+    fi
+    export ANTHROPIC_BASE_URL="${ANTHROPIC_BASE_URL:-https://litellm.diceninjagaming.com}"
+    export ANTHROPIC_AUTH_TOKEN
+    export CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1
+    export ANTHROPIC_MODEL="opusplan"
+    export ANTHROPIC_DEFAULT_OPUS_MODEL="anthropic/smart[1m]"
+    export ANTHROPIC_DEFAULT_SONNET_MODEL="anthropic/smart[1m]"
+    export ANTHROPIC_DEFAULT_HAIKU_MODEL="anthropic/cheap[1m]"
+    export CLAUDE_CODE_SUBAGENT_MODEL="anthropic/cheap[1m]"
+else
+    unset ANTHROPIC_BASE_URL
+    unset ANTHROPIC_AUTH_TOKEN
+    unset CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY
+    unset ANTHROPIC_MODEL
+    unset ANTHROPIC_DEFAULT_OPUS_MODEL
+    unset ANTHROPIC_DEFAULT_SONNET_MODEL
+    unset ANTHROPIC_DEFAULT_HAIKU_MODEL
+    unset CLAUDE_CODE_SUBAGENT_MODEL
+    unset CLAUDE_CODE_EFFORT_LEVEL
+fi
+
+# --- Sync tmux's global environment ---
+# tmux copies the environment into its global environment ONCE, when the
+# tmux server itself first starts -- not on each `new-session` call. As
+# long as that server process keeps running (across unrelated sessions
+# created and killed long before this script was last edited), later
+# sessions merge from that frozen snapshot, not from this script's fresh
+# exports (tmux(1), ENVIRONMENT section). Explicitly sync every variable
+# this script controls into tmux's global environment before creating the
+# session, so behavior is correct regardless of how long the server has
+# been alive.
+tmux start-server 2>/dev/null
+
+TMUX_SYNCED_VARS=(
+    CLAUDE_AUTOCOMPACT_PCT_OVERRIDE
+    CLAUDE_CODE_AUTO_COMPACT_WINDOW
+    CLAUDE_CODE_DISABLE_BACKGROUND_TASKS
+    CLAUDE_CODE_DISABLE_MOUSE
+    CLAUDE_CODE_NO_FLICKER
+    ANTHROPIC_BASE_URL
+    ANTHROPIC_AUTH_TOKEN
+    CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY
+    ANTHROPIC_MODEL
+    ANTHROPIC_DEFAULT_OPUS_MODEL
+    ANTHROPIC_DEFAULT_SONNET_MODEL
+    ANTHROPIC_DEFAULT_HAIKU_MODEL
+    CLAUDE_CODE_SUBAGENT_MODEL
+    CLAUDE_CODE_EFFORT_LEVEL
+    HONCHO_API_KEY
+    HONCHO_PEER_NAME
+    HONCHO_WORKSPACE
+    HONCHO_AI_PEER
+    HONCHO_ENDPOINT
+)
+
+for var in "${TMUX_SYNCED_VARS[@]}"; do
+    if [[ -n "${!var+x}" ]]; then
+        tmux set-environment -g "$var" "${!var}"
+    else
+        tmux set-environment -gu "$var" 2>/dev/null
+    fi
+done
+
+# --- Tmux ---
+# Only pass -e GH_TOKEN when we actually have one (work machines have none);
+# an empty -e GH_TOKEN= would plant an empty token in the session.
+TMUX_ARGS=(new-session -A -s "$SESSION" -c "$PWD")
+[[ -n "${GH_TOKEN:-}" ]] && TMUX_ARGS+=(-e "GH_TOKEN=$GH_TOKEN")
+tmux "${TMUX_ARGS[@]}" "claude"
